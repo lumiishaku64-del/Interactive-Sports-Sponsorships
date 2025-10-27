@@ -11,10 +11,13 @@
 (define-constant ERR_ALREADY_EXISTS (err u409))
 (define-constant ERR_EXPIRED (err u410))
 (define-constant ERR_NOT_ACTIVE (err u411))
+(define-constant ERR_MILESTONE_NOT_UNLOCKED (err u412))
 (define-constant MIN_STAKE_AMOUNT u1000000)
 (define-constant MAX_STAKE_AMOUNT u100000000)
 (define-constant REWARD_MULTIPLIER u150)
 (define-constant PERFORMANCE_THRESHOLD u75)
+(define-constant MILESTONE_BONUS_MULTIPLIER u200)
+(define-constant MILESTONE_LOCK_PERIOD u144)
 
 (define-data-var total-staked uint u0)
 (define-data-var total-players uint u0)
@@ -69,6 +72,26 @@
     total-staked: uint,
     member-count: uint,
     performance-bonus: uint
+  }
+)
+
+(define-map player-milestones
+  { player-id: uint }
+  {
+    milestone-level: uint,
+    total-goals: uint,
+    total-assists: uint,
+    total-points: uint,
+    unlocked-at: uint,
+    bonus-active: bool
+  }
+)
+
+(define-map milestone-claims
+  { staker: principal, player-id: uint, milestone-level: uint }
+  {
+    claimed-at: uint,
+    bonus-amount: uint
   }
 )
 
@@ -168,6 +191,18 @@
   (let (
     (player-data (unwrap! (map-get? players {player-id: player-id}) ERR_NOT_FOUND))
     (rating (+ (* points u2) (* assists u3) (* goals u5)))
+    (current-milestone (default-to
+      {milestone-level: u0, total-goals: u0, total-assists: u0, total-points: u0, unlocked-at: u0, bonus-active: false}
+      (map-get? player-milestones {player-id: player-id})
+    ))
+    (new-total-goals (+ (get total-goals current-milestone) goals))
+    (new-total-assists (+ (get total-assists current-milestone) assists))
+    (new-total-points (+ (get total-points current-milestone) points))
+    (current-level (get milestone-level current-milestone))
+    (new-level (if (>= new-total-goals (* (+ current-level u1) u10))
+      (+ current-level u1)
+      current-level
+    ))
   )
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
     (asserts! (get active player-data) ERR_NOT_ACTIVE)
@@ -186,6 +221,18 @@
     (map-set players
       {player-id: player-id}
       (merge player-data {performance-score: rating})
+    )
+    
+    (map-set player-milestones
+      {player-id: player-id}
+      {
+        milestone-level: new-level,
+        total-goals: new-total-goals,
+        total-assists: new-total-assists,
+        total-points: new-total-points,
+        unlocked-at: (if (> new-level current-level) stacks-block-height (get unlocked-at current-milestone)),
+        bonus-active: (if (> new-level current-level) true (get bonus-active current-milestone))
+      }
     )
     
     (ok rating)
@@ -347,4 +394,81 @@
 
 (define-read-only (get-player-count)
   (var-get total-players)
+)
+
+(define-public (claim-milestone-bonus (player-id uint))
+  (let (
+    (stake-data (unwrap! (map-get? stakes {staker: tx-sender, player-id: player-id}) ERR_NOT_FOUND))
+    (milestone-data (unwrap! (map-get? player-milestones {player-id: player-id}) ERR_NOT_FOUND))
+    (current-level (get milestone-level milestone-data))
+    (unlocked-at (get unlocked-at milestone-data))
+    (bonus-active (get bonus-active milestone-data))
+    (blocks-since-unlock (- stacks-block-height unlocked-at))
+    (stake-amount (get amount stake-data))
+    (bonus-reward (/ (* stake-amount MILESTONE_BONUS_MULTIPLIER) u100))
+    (existing-claim (map-get? milestone-claims {staker: tx-sender, player-id: player-id, milestone-level: current-level}))
+  )
+    (asserts! (get active stake-data) ERR_NOT_ACTIVE)
+    (asserts! bonus-active ERR_MILESTONE_NOT_UNLOCKED)
+    (asserts! (> current-level u0) ERR_MILESTONE_NOT_UNLOCKED)
+    (asserts! (<= blocks-since-unlock MILESTONE_LOCK_PERIOD) ERR_EXPIRED)
+    (asserts! (is-none existing-claim) ERR_ALREADY_EXISTS)
+    (asserts! (>= (as-contract (stx-get-balance tx-sender)) bonus-reward) ERR_INSUFFICIENT_BALANCE)
+    
+    (try! (as-contract (stx-transfer? bonus-reward tx-sender tx-sender)))
+    
+    (map-set milestone-claims
+      {staker: tx-sender, player-id: player-id, milestone-level: current-level}
+      {
+        claimed-at: stacks-block-height,
+        bonus-amount: bonus-reward
+      }
+    )
+    
+    (ok bonus-reward)
+  )
+)
+
+(define-read-only (get-player-milestone (player-id uint))
+  (map-get? player-milestones {player-id: player-id})
+)
+
+(define-read-only (get-milestone-claim (staker principal) (player-id uint) (milestone-level uint))
+  (map-get? milestone-claims {staker: staker, player-id: player-id, milestone-level: milestone-level})
+)
+
+(define-read-only (check-milestone-eligibility (staker principal) (player-id uint))
+  (let (
+    (stake-data (map-get? stakes {staker: staker, player-id: player-id}))
+    (milestone-data (map-get? player-milestones {player-id: player-id}))
+  )
+    (match stake-data
+      some-stake (match milestone-data
+        some-milestone (let (
+          (current-level (get milestone-level some-milestone))
+          (unlocked-at (get unlocked-at some-milestone))
+          (bonus-active (get bonus-active some-milestone))
+          (blocks-since-unlock (- stacks-block-height unlocked-at))
+          (existing-claim (map-get? milestone-claims {staker: staker, player-id: player-id, milestone-level: current-level}))
+        )
+          (ok {
+            eligible: (and 
+              (get active some-stake)
+              bonus-active
+              (> current-level u0)
+              (<= blocks-since-unlock MILESTONE_LOCK_PERIOD)
+              (is-none existing-claim)
+            ),
+            milestone-level: current-level,
+            blocks-remaining: (if (> MILESTONE_LOCK_PERIOD blocks-since-unlock) 
+              (- MILESTONE_LOCK_PERIOD blocks-since-unlock) 
+              u0
+            )
+          })
+        )
+        (err u0)
+      )
+      (err u0)
+    )
+  )
 )
